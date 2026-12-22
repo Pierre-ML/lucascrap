@@ -22,7 +22,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       release: ${{ steps.tag.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Lire et vérifier la version
         id: version
@@ -69,11 +69,11 @@ jobs:
     if: needs.version.outputs.release != 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -83,6 +83,7 @@ jobs:
           workspaces: src-tauri
 
       - run: npm ci
+      - run: npm run check
       - run: npm run build
       - run: node scripts/fetch-ffmpeg.mjs --target x86_64-pc-windows-msvc
       - run: cargo check --manifest-path src-tauri/Cargo.toml
@@ -95,16 +96,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
@@ -130,7 +131,7 @@ jobs:
           done
           exit $missing
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: Lucascrap v${{ needs.version.outputs.version }}

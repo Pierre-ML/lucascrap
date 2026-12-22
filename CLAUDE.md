@@ -28,7 +28,7 @@ Frontend (Astro) ──invoke(commande)──► Rust (#[tauri::command])
 lucascrap/
 ├── package.json, astro.config.mjs, tsconfig.json
 ├── app-icon.svg / app-icon.png      # source des icônes (npx @tauri-apps/cli icon)
-├── scripts/fetch-ffmpeg.mjs         # ffmpeg → src-tauri/binaries/ffmpeg-<triple>[.exe]
+├── scripts/fetch-ffmpeg.mjs         # ffmpeg → src-tauri/binaries/ffmpeg-<triple>.exe
 ├── scripts/build-updater.mjs        # recompile le NSIS rendu avec /DMDL_UPDATER → exe de mise à jour
 ├── scripts/name-installers.mjs      # noms fixes → src-tauri/target/release/bundle/release/
 ├── scripts/bump-version.mjs         # version : package.json, package-lock.json, tauri.conf.json, Cargo.toml/lock
@@ -109,7 +109,7 @@ Règles d'une source : s'arrêter si `tx.send` échoue ou si `ctx.cancel` est le
 ## Points d'attention
 
 - **Installateurs Windows** : `src-tauri/windows/installer.nsi` est un template NSIS personnalisé (basé sur celui de tauri-bundler, modifications marquées `; MDL:`), installMode `currentUser`. Le même script produit deux exe : le SETUP (`tauri build`, première installation, refuse si déjà installé) et l'UPDATE (`build-updater.mjs`, `/DMDL_UPDATER` : copie par-dessus l'installation existante, relance l'app une fois). Contrat avec `updater.rs` : l'app télécharge `releases/latest/download/Lucascrap-Update.exe` et le lance avec `/MDL_WAITPID=<pid>` ; le `.onInit` attend ce PID (15 s max). Noms d'assets à ne pas changer sans mettre à jour `updater.rs`. `mainBinaryName` = `lucascrap`. Le sidecar `ffmpeg.exe` est installé/supprimé via `externalBin`.
-- **ffmpeg sidecar** : `bundle.externalBin = ["binaries/ffmpeg"]` ; le fichier `ffmpeg-<triple>[.exe]` doit exister avant `tauri dev/build` (`fetch-ffmpeg`). À l'exécution : `ffmpeg[.exe]` à côté de `current_exe()`, sinon le PATH.
+- **ffmpeg sidecar** : `bundle.externalBin = ["binaries/ffmpeg"]` ; le fichier `ffmpeg-<triple>.exe` doit exister avant `tauri dev/build` (`fetch-ffmpeg`). À l'exécution : `ffmpeg.exe` à côté de `current_exe()`, sinon le PATH.
 - **`cookies_for_url`** (webview Tauri) : à n'appeler qu'en contexte **async** sur Windows, sinon deadlock.
 - **X** : le `queryId` GraphQL périme régulièrement ; en cas d'erreur 400/404 sur les likes, le re-extraire du bundle JS de x.com.
 - **Nommage** : Google `motclé_NNN_LARGExHAUT.ext` (numérotation continue) ; X `user_tweetId_NN` ; Reddit `Titre du post[_NN]`. Caractères interdits nettoyés, 120 car. max, suffixe `_2`, `_3`… en cas de collision. L'extension vient du format de sortie choisi (png/jpg/webp/avif, mp4 pour h264/h265, webm pour vp9/av1).

@@ -1,21 +1,17 @@
 #!/usr/bin/env node
-// Télécharge un ffmpeg statique et l'installe en src-tauri/binaries/ffmpeg-<triple>[.exe]
-// (sidecar Tauri). Node >= 20, aucune dépendance npm.
+// Télécharge un ffmpeg statique et l'installe en src-tauri/binaries/ffmpeg-<triple>.exe
+// (sidecar Tauri). Node >= 20, aucune dépendance npm. Windows uniquement.
 //
 // Usage : node scripts/fetch-ffmpeg.mjs [--target <triple>] [--from-path] [--force]
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const BTBN = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest";
 const SOURCES = {
-  "x86_64-pc-windows-msvc": { url: `${BTBN}/ffmpeg-master-latest-win64-gpl.zip`, archive: "zip", bin: "ffmpeg.exe" },
-  "x86_64-unknown-linux-gnu": { url: `${BTBN}/ffmpeg-master-latest-linux64-gpl.tar.xz`, archive: "tar.xz", bin: "ffmpeg" },
-  "aarch64-apple-darwin": { url: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip", archive: "zip", bin: "ffmpeg" },
-  "x86_64-apple-darwin": { url: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip", archive: "zip", bin: "ffmpeg" },
+  "x86_64-pc-windows-msvc": { url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" },
 };
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,9 +45,8 @@ function hostTriple() {
 }
 
 function findInPath(name) {
-  const cmd = process.platform === "win32" ? "where" : "which";
   try {
-    const out = execFileSync(cmd, [name], { encoding: "utf8" });
+    const out = execFileSync("where", [name], { encoding: "utf8" });
     const first = out.split(/\r?\n/).find(Boolean);
     if (first) return first.trim();
   } catch {}
@@ -97,8 +92,9 @@ async function download(url, dest) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const target = opts.target || hostTriple();
-  const isWin = target.includes("windows");
-  const dest = join(outDir, `ffmpeg-${target}${isWin ? ".exe" : ""}`);
+  const src = SOURCES[target];
+  if (!src) die(`cible non prise en charge : ${target}. Cibles : ${Object.keys(SOURCES).join(", ")}.`);
+  const dest = join(outDir, `ffmpeg-${target}.exe`);
 
   if (existsSync(dest) && !opts.force) {
     console.log(`ffmpeg déjà présent : ${dest} (utilise --force pour le remplacer).`);
@@ -112,28 +108,25 @@ async function main() {
     console.log(`Copie de ${found}`);
     copyFileSync(found, dest);
   } else {
-    const src = SOURCES[target];
-    if (!src) die(`cible non prise en charge : ${target}. Cibles : ${Object.keys(SOURCES).join(", ")}.`);
     const tmp = mkdtempSync(join(tmpdir(), "ffmpeg-fetch-"));
     try {
-      const archive = join(tmp, `ffmpeg.${src.archive}`);
+      const archive = join(tmp, "ffmpeg.zip");
       await download(src.url, archive);
       const extractDir = join(tmp, "extract");
       mkdirSync(extractDir);
       console.log("Extraction…");
-      // Windows : tar.exe système (bsdtar, gère .zip) plutôt que le tar GNU de Git Bash.
+      // tar.exe système (bsdtar, gère .zip) plutôt que le tar GNU de Git Bash.
       // Chemins relatifs + cwd pour éviter que "C:" soit lu comme un hôte distant.
-      const sysTar = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
-      execFileSync(existsSync(sysTar) ? sysTar : "tar", ["-xf", `ffmpeg.${src.archive}`, "-C", "extract"], { stdio: "inherit", cwd: tmp });
-      const bin = findRecursive(extractDir, src.bin);
-      if (!bin) die(`${src.bin} introuvable dans l'archive.`);
+      const sysTar = join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      execFileSync(existsSync(sysTar) ? sysTar : "tar", ["-xf", "ffmpeg.zip", "-C", "extract"], { stdio: "inherit", cwd: tmp });
+      const bin = findRecursive(extractDir, "ffmpeg.exe");
+      if (!bin) die("ffmpeg.exe introuvable dans l'archive.");
       copyFileSync(bin, dest);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   }
 
-  if (!isWin) chmodSync(dest, 0o755);
   console.log(`ffmpeg installé : ${dest} (${(statSync(dest).size / 1048576).toFixed(1)} Mo)`);
 }
 
