@@ -1,6 +1,6 @@
 [package]
 name = "lucascrap"
-version = "1.0.0"
+version = "1.0.1"
 description = "Lucascrap — Google Images, likes X, posts enregistrés Reddit"
 license = "MIT"
 edition = "2024"
