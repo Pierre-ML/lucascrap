@@ -11,18 +11,14 @@
 //   aigle   = Comptes
 //   cerf    = Réglages
 type Point = [number, number];
-export interface Animal {
-  id: string;
-  set: string;
+interface Animal {
   facets: { points: Point[]; opacity: number }[];
   eyes: { cx: number; cy: number; r: number }[];
   accents: { points: Point[] }[];
 }
 
-export const animals: Record<string, Animal> = {
+const animals: Record<string, Animal> = {
   pie: {
-    id: 'pie',
-    set: 'minimal',
     facets: [
       { points: [[33,13],[40,4],[50,7],[44,13]], opacity: 0.9 },
       { points: [[33,13],[44,13],[50,7],[51,17],[43,21],[35,20]], opacity: 0.4 },
@@ -39,8 +35,6 @@ export const animals: Record<string, Animal> = {
     accents: [],
   },
   corbeau: {
-    id: 'corbeau',
-    set: 'minimal',
     facets: [
       { points: [[33,19],[38,9],[47,5],[52,12],[49,14]], opacity: 0.85 },
       { points: [[33,19],[49,14],[49,24],[41,27]], opacity: 1 },
@@ -56,8 +50,6 @@ export const animals: Record<string, Animal> = {
     accents: [],
   },
   hibou: {
-    id: 'hibou',
-    set: 'minimal',
     facets: [
       { points: [[10,8],[32,22],[32,58],[10,40]], opacity: 0.6 },
       { points: [[54,8],[32,22],[32,58],[54,40]], opacity: 0.35 },
@@ -67,8 +59,6 @@ export const animals: Record<string, Animal> = {
     accents: [],
   },
   renard: {
-    id: 'renard',
-    set: 'minimal',
     facets: [
       { points: [[5,3],[28,26],[7,31]], opacity: 0.7 },
       { points: [[4,37],[7,31],[28,26],[32,40]], opacity: 0.5 },
@@ -84,8 +74,6 @@ export const animals: Record<string, Animal> = {
     accents: [{ points: [[30.5,57],[33.5,57],[32,60]] }],
   },
   aigle: {
-    id: 'aigle',
-    set: 'minimal',
     facets: [
       { points: [[12,12],[36,8],[42,26]], opacity: 1 },
       { points: [[36,8],[58,30],[44,30]], opacity: 0.8 },
@@ -97,8 +85,6 @@ export const animals: Record<string, Animal> = {
     accents: [],
   },
   cerf: {
-    id: 'cerf',
-    set: 'minimal',
     facets: [
       { points: [[19,26],[8,4],[27,25]], opacity: 0.85 },
       { points: [[18,17],[4,14],[23,21]], opacity: 0.6 },

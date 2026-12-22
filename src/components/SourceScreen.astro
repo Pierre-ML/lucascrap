@@ -29,11 +29,11 @@ const { id, animal, title, description, account, action } = Astro.props;
       </div>
       <div class="w-40">
         <label class="field-label" for={`${id}-image-format`}>Images</label>
-        <select id={`${id}-image-format`} class="field" data-format="image"></select>
+        <select id={`${id}-image-format`} class="field"></select>
       </div>
       <div class="w-40">
         <label class="field-label" for={`${id}-video-format`}>Vidéos</label>
-        <select id={`${id}-video-format`} class="field" data-format="video"></select>
+        <select id={`${id}-video-format`} class="field"></select>
       </div>
       <button id={`${id}-add`} type="button" class="button-primary ml-auto" disabled>{action}</button>
     </div>

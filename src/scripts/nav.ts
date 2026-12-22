@@ -1,5 +1,4 @@
-export const SCREENS = ['google', 'x', 'reddit', 'accounts', 'settings'] as const;
-export type Screen = (typeof SCREENS)[number];
+type Screen = 'google' | 'x' | 'reddit' | 'accounts' | 'settings';
 
 export function showScreen(name: Screen): void {
   document.querySelectorAll<HTMLElement>('[data-screen]').forEach((el) => {

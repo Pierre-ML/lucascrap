@@ -1,8 +1,7 @@
 import { getSettings, saveSettings, appUninstall, errMsg, type Settings, type ImageFormat, type VideoFormat } from './api';
 import { toast } from './toast';
 import { state } from './state';
-
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+import { $ } from './dom';
 
 let current: Settings | null = null;
 

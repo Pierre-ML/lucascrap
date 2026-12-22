@@ -88,15 +88,27 @@ function updateCount(): void {
   document.getElementById('gallery-empty')!.hidden = n > 0;
 }
 
-function prepend(m: MediaSaved): void {
+const findTile = (path: string) =>
+  Array.from(grid().children as HTMLCollectionOf<HTMLElement>).find((t) => t.dataset.path === path);
+
+function removeTile(tile: HTMLElement): void {
+  observer?.unobserve(tile);
+  tile.remove();
+}
+
+/** Retire les vignettes les plus anciennes au-delà de la limite, puis met à jour le compteur. */
+function trim(): void {
   const g = grid();
-  g.prepend(makeTile(m));
-  while (g.childElementCount > MAX_TILES) {
-    const last = g.lastElementChild as HTMLElement;
-    observer?.unobserve(last);
-    last.remove();
-  }
+  while (g.childElementCount > MAX_TILES) removeTile(g.lastElementChild as HTMLElement);
   updateCount();
+}
+
+function prepend(m: MediaSaved): void {
+  // Un même chemin réécrit (fichier supprimé puis re-téléchargé) remplace son ancienne vignette.
+  const old = findTile(m.path);
+  if (old) removeTile(old);
+  grid().prepend(makeTile(m));
+  trim();
 }
 
 export async function initGallery(): Promise<void> {
@@ -113,9 +125,15 @@ export async function initGallery(): Promise<void> {
     const list = await recentMedia(200);
     const frag = document.createDocumentFragment();
     // plus récent d'abord, on garde l'ordre ; les médias arrivés entre-temps restent en tête
-    list.forEach((m) => frag.appendChild(makeTile(m)));
+    // et ne sont pas ajoutés une seconde fois
+    const seen = new Set(Array.from(grid().children as HTMLCollectionOf<HTMLElement>, (t) => t.dataset.path));
+    for (const m of list) {
+      if (seen.has(m.path)) continue;
+      seen.add(m.path);
+      frag.appendChild(makeTile(m));
+    }
     grid().appendChild(frag);
-    updateCount();
+    trim();
   } catch (e) {
     toast(errMsg(e), 'err');
   }

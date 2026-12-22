@@ -1,4 +1,4 @@
-import { queueAdd, errMsg, type JobRequest, type Settings, type ImageFormat, type VideoFormat } from './api';
+import { queueAdd, errMsg, type JobRequest, type Settings, type ImageFormat, type VideoFormat, type FormatChoice } from './api';
 import { currentSettings } from './settings';
 import { toast } from './toast';
 import { state } from './state';
@@ -37,10 +37,10 @@ function syncFormatSelects(s: Settings | null): void {
   }
 }
 
-function formatsOf(prefix: string): { imageFormat?: ImageFormat; videoFormat?: VideoFormat } {
+function formatsOf(prefix: string): FormatChoice {
   const img = (document.getElementById(`${prefix}-image-format`) as HTMLSelectElement).value;
   const vid = (document.getElementById(`${prefix}-video-format`) as HTMLSelectElement).value;
-  const out: { imageFormat?: ImageFormat; videoFormat?: VideoFormat } = {};
+  const out: FormatChoice = {};
   if (img) out.imageFormat = img as ImageFormat;
   if (vid) out.videoFormat = vid as VideoFormat;
   return out;
@@ -64,7 +64,7 @@ async function add(btn: HTMLButtonElement, req: JobRequest): Promise<void> {
 }
 
 /** Active/désactive les boutons selon le backend et l'état des comptes. */
-export function refreshButtons(): void {
+function refreshButtons(): void {
   const g = document.getElementById('google-add') as HTMLButtonElement;
   const q = document.getElementById('google-query') as HTMLInputElement;
   g.disabled = !state.tauri || q.value.trim() === '';

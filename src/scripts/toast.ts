@@ -1,4 +1,4 @@
-export type ToastKind = 'ok' | 'err' | 'info';
+type ToastKind = 'ok' | 'err' | 'info';
 
 export function toast(message: string, kind: ToastKind = 'info', ms = 4000): void {
   const host = document.getElementById('toasts');

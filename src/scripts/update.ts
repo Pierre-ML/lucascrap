@@ -3,8 +3,7 @@
 import { appCheckUpdate, appInstallUpdate, onUpdateProgress, errMsg, type UpdateInfo } from './api';
 import { toast } from './toast';
 import { state } from './state';
-
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+import { $ } from './dom';
 
 let known: UpdateInfo | null = null;
 let checking = false;

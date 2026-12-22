@@ -1,14 +1,14 @@
 // Zones redimensionnables à la souris (et au clavier), tailles mémorisées dans localStorage.
 
-export interface LayoutState {
+interface LayoutState {
   sidebar: number; // px
   queue: number; // px
   queueSplit: number; // ratio 0..1 (part de la File d'attente)
   gallery: number; // ratio 0..1 (part de la hauteur de main)
 }
 
-export const LAYOUT_KEY = 'mdl.layout';
-export const LAYOUT_DEFAULTS: LayoutState = { sidebar: 256, queue: 360, queueSplit: 0.6, gallery: 0.46 };
+const LAYOUT_KEY = 'mdl.layout';
+const LAYOUT_DEFAULTS: LayoutState = { sidebar: 256, queue: 360, queueSplit: 0.6, gallery: 0.46 };
 
 const SIDEBAR_MIN = 180;
 const SIDEBAR_MAX = 420;
@@ -260,9 +260,7 @@ export function initResize(): void {
       raf = 0;
       // Au re-bornage on ne réécrit pas les préférences : seules les valeurs
       // effectives affichées changent, les ratios restent ceux de l'utilisateur.
-      const saved = { ...layout };
       for (const z of zones) render(z);
-      layout = saved;
     });
   });
 }

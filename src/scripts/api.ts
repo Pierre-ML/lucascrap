@@ -13,16 +13,14 @@ export type Settings = {
   videoFormat: VideoFormat;
   imageQuality: number;
 };
-type FormatChoice = { imageFormat?: ImageFormat; videoFormat?: VideoFormat };
+export type FormatChoice = { imageFormat?: ImageFormat; videoFormat?: VideoFormat };
 export type JobRequest =
   | ({ kind: 'google'; query: string; limit: number } & FormatChoice)
   | ({ kind: 'xLikes'; limit: number } & FormatChoice)
   | ({ kind: 'redditSaved'; limit: number } & FormatChoice);
 export type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
-export type JobKind = 'google' | 'xLikes' | 'redditSaved';
 export type JobInfo = {
   id: string;
-  kind: JobKind;
   label: string;
   status: JobStatus;
   found: number;
@@ -31,21 +29,16 @@ export type JobInfo = {
   failed: number;
   limit: number;
   error: string | null;
-  destDir: string;
-  startedAt: number | null;
-  finishedAt: number | null;
 };
-export type JobLog = { jobId: string; level: 'info' | 'warn' | 'error'; message: string; ts: number };
+export type JobLog = { level: 'info' | 'warn' | 'error'; message: string; ts: number };
 export type MediaSaved = {
-  jobId: string;
   path: string;
   kind: 'image' | 'video';
   width: number | null;
   height: number | null;
-  bytes: number;
 };
-export type FfmpegStatus = { available: boolean; path: string | null; version: string | null };
-export type AccountInfo = { connected: boolean; username: string | null };
+type FfmpegStatus = { available: boolean; path: string | null; version: string | null };
+type AccountInfo = { connected: boolean; username: string | null };
 export type AccountStatus = { x: AccountInfo; reddit: AccountInfo };
 export type Provider = 'x' | 'reddit';
 
@@ -84,10 +77,9 @@ export type UpdateInfo = {
   current: string;
   latest: string | null;
   available: boolean;
-  notes: string | null;
   url: string | null;
 };
-export type UpdateProgress = { downloaded: number; total: number | null };
+type UpdateProgress = { downloaded: number; total: number | null };
 
 export const appCheckUpdate = () => invoke<UpdateInfo>('app_check_update');
 export const appInstallUpdate = () => invoke<null>('app_install_update');
