@@ -10,24 +10,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
-use rand::Rng;
+use anyhow::{Result, anyhow, bail};
 use regex::Regex;
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE,
-    COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
-};
 use reqwest::StatusCode;
-use serde_json::{json, Map, Value};
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName,
+    HeaderValue, ORIGIN, REFERER, SET_COOKIE,
+};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::Sender;
 
-use super::{MediaCandidate, SourceCtx};
+use super::{MediaCandidate, SourceCtx, now_ms};
 
 /// Bearer public du client web x.com (identique pour tous les utilisateurs).
-const BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+pub const BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const HOME_URL: &str = "https://x.com/";
 const API_ROOT: &str = "https://x.com/i/api/graphql";
 /// queryId de repli de l'opération `Likes` (relevé dans gallery-dl 1.32.6).
@@ -263,7 +261,6 @@ impl XApi<'_> {
 
     fn page_headers(&self) -> Result<HeaderMap> {
         let mut h = HeaderMap::new();
-        h.insert(USER_AGENT, HeaderValue::from_static(UA));
         h.insert(
             ACCEPT,
             HeaderValue::from_static(
@@ -306,7 +303,6 @@ impl XApi<'_> {
         h.insert(COOKIE, self.cookie_value()?);
         h.insert(REFERER, HeaderValue::from_static(HOME_URL));
         h.insert(ORIGIN, HeaderValue::from_static("https://x.com"));
-        h.insert(USER_AGENT, HeaderValue::from_static(UA));
         h.insert(ACCEPT, HeaderValue::from_static("*/*"));
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         h.insert(
@@ -436,9 +432,11 @@ impl XApi<'_> {
                 StatusCode::TOO_MANY_REQUESTS => {
                     rate_limit_waits += 1;
                     if rate_limit_waits > MAX_RATE_LIMIT_WAITS {
-                        bail!("Limite de requêtes X atteinte trop de fois d'affilée, réessaie plus tard");
+                        bail!(
+                            "Limite de requêtes X atteinte trop de fois d'affilée, réessaie plus tard"
+                        );
                     }
-                    let wait = rate_limit_wait_secs(&headers, now_secs());
+                    let wait = rate_limit_wait_secs(&headers, (now_ms() / 1000) as u64);
                     self.ctx
                         .log
                         .info(format!("Limite X atteinte, reprise dans {wait} s"));
@@ -478,7 +476,11 @@ impl XApi<'_> {
                         "L'API X répond 404 de façon systématique (queryId {} {}). Cause probable : \
                          X exige l'en-tête x-client-transaction-id (non pris en charge) ou le queryId est périmé.",
                         op.query_id,
-                        if op.discovered { "découvert" } else { "de repli" }
+                        if op.discovered {
+                            "découvert"
+                        } else {
+                            "de repli"
+                        }
                     );
                 }
                 s if s.is_server_error() => {
@@ -557,7 +559,6 @@ async fn discover_operation(api: &mut XApi<'_>) -> Result<Option<LikesOperation>
             .ctx
             .http
             .get(url.as_str())
-            .header(USER_AGENT, UA)
             .header(REFERER, HOME_URL)
             .timeout(Duration::from_secs(60));
         let Some(resp) = api.send(req).await? else {
@@ -747,10 +748,10 @@ fn parse_entry(entry: &Value, page: &mut LikesPage) {
         .and_then(Value::as_str)
         .unwrap_or("");
     if entry_id.starts_with("cursor-bottom") || cursor_type == "Bottom" {
-        if let Some(val) = content.get("value").and_then(Value::as_str) {
-            if !val.is_empty() {
-                page.cursor = Some(val.to_string());
-            }
+        if let Some(val) = content.get("value").and_then(Value::as_str)
+            && !val.is_empty()
+        {
+            page.cursor = Some(val.to_string());
         }
         return;
     }
@@ -897,9 +898,10 @@ fn best_mp4_variant(m: &Value) -> Option<String> {
 }
 
 /// Cookie `twid` (`u%3D123` ou `"u=123"`) → `123`.
-fn user_id_from_twid(raw: &str) -> Option<String> {
+pub fn user_id_from_twid(raw: &str) -> Option<String> {
     let decoded = urlencoding::decode(raw.trim().trim_matches('"')).ok()?;
-    let id = decoded.trim().trim_matches('"').strip_prefix("u=")?;
+    let id = decoded.trim().trim_matches('"');
+    let id = id.strip_prefix("u=").unwrap_or(id);
     (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_string())
 }
 
@@ -923,15 +925,15 @@ fn parse_missing_features(body: &str) -> Vec<String> {
 
 /// Messages `errors[].message` de l'API, sinon début du corps.
 fn api_error_message(body: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
-        if let Some(errors) = v.get("errors").and_then(Value::as_array) {
-            let msgs: Vec<&str> = errors
-                .iter()
-                .filter_map(|e| e.get("message").and_then(Value::as_str))
-                .collect();
-            if !msgs.is_empty() {
-                return truncate(&msgs.join(" ; "), 300);
-            }
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(errors) = v.get("errors").and_then(Value::as_array)
+    {
+        let msgs: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| e.get("message").and_then(Value::as_str))
+            .collect();
+        if !msgs.is_empty() {
+            return truncate(&msgs.join(" ; "), 300);
         }
     }
     let t = body.trim();
@@ -997,15 +999,8 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn page_pause_ms() -> u64 {
-    rand::thread_rng().gen_range(500..=900)
+    rand::random_range(500..=900)
 }
 
 /// Attend `dur` ; `false` si le job a été annulé entre-temps.
@@ -1263,9 +1258,10 @@ mod tests {
             &HashMap::new(),
         )
         .expect("url");
-        assert!(url
-            .path()
-            .ends_with(&format!("/{FALLBACK_LIKES_QUERY_ID}/Likes")));
+        assert!(
+            url.path()
+                .ends_with(&format!("/{FALLBACK_LIKES_QUERY_ID}/Likes"))
+        );
         let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
         let vars: Value = serde_json::from_str(&pairs["variables"]).expect("variables");
         assert_eq!(vars["userId"], "42");

@@ -5,28 +5,29 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use anyhow::{anyhow, Context, Result};
-use base64::engine::general_purpose::STANDARD as B64;
+use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use rand::RngCore;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+
+use crate::settings::write_atomic;
+use crate::sources::{USER_AGENT, now_ms, reddit, x};
 
 // Identifiant hérité de l'ancien nom (Media Downloader) : ne pas changer, sinon les sessions sont perdues.
 const KEYRING_SERVICE: &str = "com.mediadownloader.app";
 const KEYRING_USER: &str = "session-key";
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
-const X_BEARER: &str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+const KEY_FILE: &str = "session.key";
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 // ── Types publics ───────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     X,
@@ -42,14 +43,14 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionCookie {
     pub name: String,
     pub value: String,
     pub domain: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub cookies: Vec<SessionCookie>,
     pub username: Option<String>,
@@ -76,14 +77,14 @@ impl Session {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountInfo {
     pub connected: bool,
     pub username: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountStatus {
     pub x: AccountInfo,
@@ -139,35 +140,21 @@ fn data_dir(app: &AppHandle) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, data).context("écriture du fichier temporaire")?;
-    std::fs::rename(&tmp, path).context("remplacement du fichier")?;
-    Ok(())
-}
-
 fn decode_key(b64: &str) -> Option<[u8; 32]> {
     let bytes = B64.decode(b64.trim()).ok()?;
     <[u8; 32]>::try_from(bytes.as_slice()).ok()
 }
 
-fn new_key() -> [u8; 32] {
-    let mut k = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut k);
-    k
+fn read_key_file(dir: &Path) -> Option<[u8; 32]> {
+    decode_key(&std::fs::read_to_string(dir.join(KEY_FILE)).ok()?)
 }
 
 fn key_from_file(dir: &Path) -> Result<[u8; 32]> {
-    let path = dir.join("session.key");
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        if let Some(k) = decode_key(&s) {
-            return Ok(k);
-        }
+    if let Some(k) = read_key_file(dir) {
+        return Ok(k);
     }
-    let key = new_key();
-    atomic_write(&path, B64.encode(key).as_bytes())?;
+    let key: [u8; 32] = rand::random();
+    write_atomic(&dir.join(KEY_FILE), B64.encode(key).as_bytes()).context("écriture de la clé")?;
     Ok(key)
 }
 
@@ -193,7 +180,8 @@ fn load_or_create_key(dir: &Path) -> Result<[u8; 32]> {
             return key_from_file(dir);
         }
     }
-    let key = new_key();
+    // Trousseau vide : reprend la clé d'un ancien repli, sinon les sessions seraient perdues
+    let key = read_key_file(dir).unwrap_or_else(rand::random);
     match entry.set_password(&B64.encode(key)) {
         Ok(()) => Ok(key),
         Err(e) => {
@@ -201,6 +189,20 @@ fn load_or_create_key(dir: &Path) -> Result<[u8; 32]> {
             key_from_file(dir)
         }
     }
+}
+
+/// Format de sessions.bin : nonce (12 octets) + texte chiffré AES-256-GCM (tag inclus).
+fn encrypt(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
+    let nonce: [u8; 12] = rand::random();
+    let ct = Aes256Gcm::new(key.into())
+        .encrypt(&nonce.into(), plain)
+        .map_err(|_| anyhow!("échec du chiffrement"))?;
+    Ok([&nonce[..], &ct].concat())
+}
+
+fn decrypt(key: &[u8; 32], blob: &[u8]) -> Option<Vec<u8>> {
+    let (nonce, ct) = blob.split_first_chunk::<12>()?;
+    Aes256Gcm::new(key.into()).decrypt(nonce.into(), ct).ok()
 }
 
 fn read_store(app: &AppHandle) -> Result<Store> {
@@ -211,23 +213,18 @@ fn read_store(app: &AppHandle) -> Result<Store> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
         Err(e) => return Err(e).context("lecture de sessions.bin"),
     };
-    if blob.len() < 13 {
-        eprintln!("[auth] sessions.bin corrompu : ignoré");
-        return Ok(Store::default());
-    }
-    let key = load_or_create_key(&dir)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("clé invalide : {e}"))?;
-    let (nonce, ct) = blob.split_at(12);
-    match cipher.decrypt(Nonce::from_slice(nonce), ct) {
-        Ok(plain) => match serde_json::from_slice::<Store>(&plain) {
+    match decrypt(&load_or_create_key(&dir)?, &blob) {
+        Some(plain) => match serde_json::from_slice::<Store>(&plain) {
             Ok(s) => Ok(s),
             Err(e) => {
                 eprintln!("[auth] sessions.bin illisible ({e}) : ignoré");
                 Ok(Store::default())
             }
         },
-        Err(_) => {
-            eprintln!("[auth] déchiffrement impossible (clé changée ?) : sessions ignorées");
+        None => {
+            eprintln!(
+                "[auth] déchiffrement impossible (clé changée ou fichier corrompu ?) : sessions ignorées"
+            );
             Ok(Store::default())
         }
     }
@@ -236,17 +233,8 @@ fn read_store(app: &AppHandle) -> Result<Store> {
 fn write_store(app: &AppHandle, store: &Store) -> Result<()> {
     let dir = data_dir(app)?;
     let key = load_or_create_key(&dir)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| anyhow!("clé invalide : {e}"))?;
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let plain = serde_json::to_vec(store)?;
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
-        .map_err(|_| anyhow!("échec du chiffrement"))?;
-    let mut out = Vec::with_capacity(12 + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    atomic_write(&dir.join("sessions.bin"), &out)
+    let out = encrypt(&key, &serde_json::to_vec(store)?)?;
+    write_atomic(&dir.join("sessions.bin"), &out).context("écriture de sessions.bin")
 }
 
 fn update_store(app: &AppHandle, f: impl FnOnce(&mut Store)) -> Result<Store> {
@@ -406,10 +394,10 @@ async fn poll_login(app: AppHandle, provider: Provider) -> Result<AccountStatus,
             cookies,
             username: None,
             user_id: None,
-            saved_at: now_secs(),
+            saved_at: now_ms() / 1000,
         };
         if provider == Provider::X {
-            session.user_id = session.get("twid").and_then(parse_twid);
+            session.user_id = session.get("twid").and_then(x::user_id_from_twid);
         }
         session.username = fetch_username(provider, &session).await;
 
@@ -428,28 +416,9 @@ fn has(cookies: &[SessionCookie], name: &str) -> bool {
         .any(|c| c.name == name && !c.value.is_empty())
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// `u%3D123` ou `"u=123"` → `123`.
-fn parse_twid(raw: &str) -> Option<String> {
-    let decoded = urlencoding::decode(raw).ok()?.into_owned();
-    let trimmed = decoded.trim().trim_matches('"');
-    let id = trimmed.strip_prefix("u=").unwrap_or(trimmed);
-    if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-        Some(id.to_string())
-    } else {
-        None
-    }
-}
-
 async fn fetch_username(provider: Provider, session: &Session) -> Option<String> {
     let client = reqwest::Client::builder()
-        .user_agent(UA)
+        .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(15))
         .build()
         .ok()?;
@@ -459,7 +428,7 @@ async fn fetch_username(provider: Provider, session: &Session) -> Option<String>
             let ct0 = session.get("ct0")?;
             let resp = client
                 .get("https://api.x.com/1.1/account/settings.json")
-                .header("authorization", format!("Bearer {X_BEARER}"))
+                .header("authorization", x::BEARER)
                 .header("x-csrf-token", ct0)
                 .header("x-twitter-auth-type", "OAuth2Session")
                 .header("cookie", cookie)
@@ -474,7 +443,7 @@ async fn fetch_username(provider: Provider, session: &Session) -> Option<String>
         }
         Provider::Reddit => {
             let resp = client
-                .get("https://www.reddit.com/api/me.json")
+                .get(reddit::ME_URL)
                 .header("cookie", cookie)
                 .header("accept", "application/json")
                 .send()
@@ -484,11 +453,41 @@ async fn fetch_username(provider: Provider, session: &Session) -> Option<String>
                 return None;
             }
             let v: serde_json::Value = resp.json().await.ok()?;
-            v.pointer("/data/name")
-                .or_else(|| v.get("name"))?
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            reddit::me_name(&v)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Vecteur AES-256-GCM connu (McGrew & Viega, cas 14) : garantit que les sessions.bin existants restent lisibles.
+    #[test]
+    fn decrypts_known_vector() {
+        let blob = hex(concat!(
+            "000000000000000000000000",         // nonce
+            "cea7403d4d606b6e074ec5d3baf39d18", // texte chiffré
+            "d0d1c8a799996bf0265b98b5d48ab919", // tag
+        ));
+        assert_eq!(decrypt(&[0; 32], &blob), Some(vec![0; 16]));
+        assert_eq!(decrypt(&[1; 32], &blob), None);
+        assert_eq!(decrypt(&[0; 32], &blob[..5]), None);
+    }
+
+    #[test]
+    fn encrypt_roundtrip_uses_fresh_nonce() {
+        let key = [7; 32];
+        let (a, b) = (encrypt(&key, b"x").unwrap(), encrypt(&key, b"x").unwrap());
+        assert_eq!(a.len(), 12 + 1 + 16);
+        assert_ne!(a[..12], b[..12]);
+        assert_eq!(decrypt(&key, &a).as_deref(), Some(&b"x"[..]));
     }
 }

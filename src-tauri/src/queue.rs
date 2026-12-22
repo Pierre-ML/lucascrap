@@ -1,29 +1,33 @@
 //! File d'attente : un seul job à la fois, événements `job-update` throttlés.
 
 use std::collections::{HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{self, Provider};
 use crate::pipeline::{self, sanitize_filename};
 use crate::settings::{self, ImageFormat, VideoFormat};
-use crate::sources::{self, now_ms, JobLogger, SourceCtx};
+use crate::sources::{self, JobLogger, SourceCtx, USER_AGENT, now_ms};
 
 const RECENT_MAX: usize = 500;
 const CHANNEL_CAP: usize = 32;
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
-(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
 
 // ── Types exposés au frontend ──────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum JobRequest {
     Google {
         query: String,
@@ -329,7 +333,8 @@ async fn runner(app: AppHandle, q: Arc<Inner>) {
             })
         };
 
-        let result = run_job(
+        // Un panic ne doit coûter que ce job, pas toute la file
+        let job = run_job(
             &app,
             &q,
             &handle,
@@ -337,8 +342,9 @@ async fn runner(app: AppHandle, q: Arc<Inner>) {
             request,
             cancel.clone(),
             log.clone(),
-        )
-        .await;
+        );
+        let result = no_panic(job).await;
+        clean_tmp_dir(&app, &info.id).await;
         tick_stop.cancel();
         let _ = ticker.await;
         let store = q.store.clone();
@@ -374,6 +380,40 @@ async fn runner(app: AppHandle, q: Arc<Inner>) {
     }
 }
 
+/// Transforme un panic du futur en erreur.
+async fn no_panic<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    AssertUnwindSafe(fut)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|p| {
+            let msg = p
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("panic");
+            Err(anyhow::anyhow!("Erreur interne : {msg}"))
+        })
+}
+
+fn job_tmp_dir(app: &AppHandle, id: &str) -> tauri::Result<PathBuf> {
+    Ok(app.path().app_cache_dir()?.join("jobs").join(id))
+}
+
+/// Supprime le dossier temporaire du job (fin, erreur ou panic). Plusieurs essais : un ffmpeg
+/// tout juste tué peut encore verrouiller ses fichiers.
+async fn clean_tmp_dir(app: &AppHandle, id: &str) {
+    let Ok(dir) = job_tmp_dir(app, id) else {
+        return;
+    };
+    for _ in 0..5 {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        if !dir.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Exécute un job : source (producteur) + pipeline (consommateur) en parallèle.
 async fn run_job(
     app: &AppHandle,
@@ -398,7 +438,7 @@ async fn run_job(
     })?;
     settings::allow_dest(app, &dest_dir);
 
-    let tmp_dir = app.path().app_cache_dir()?.join("jobs").join(&info.id);
+    let tmp_dir = job_tmp_dir(app, &info.id)?;
     std::fs::create_dir_all(&tmp_dir)?;
 
     let session = match &request {
@@ -437,7 +477,7 @@ async fn run_job(
     let cfg = pipeline::PipelineCfg {
         ffmpeg,
         dest_dir,
-        tmp_dir: tmp_dir.clone(),
+        tmp_dir,
         parallel: s.parallel as usize,
         optimize_png: s.optimize_png,
         reencode_video: s.reencode_video,
@@ -457,7 +497,6 @@ async fn run_job(
     );
 
     let (src_res, limit_reached) = tokio::join!(source, pipe);
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     match src_res {
         Err(e) if !limit_reached && !cancel.is_cancelled() => Err(e),
@@ -481,28 +520,14 @@ fn job_folder(dest: &Path, req: &JobRequest) -> PathBuf {
 pub async fn queue_add(
     app: AppHandle,
     state: State<'_, QueueState>,
-    request: JobRequest,
+    mut request: JobRequest,
 ) -> Result<JobInfo, String> {
-    let request = match request {
-        JobRequest::Google {
-            query,
-            limit,
-            image_format,
-            video_format,
-        } => {
-            let query = query.trim().to_string();
-            if query.is_empty() {
-                return Err("Mot-clé vide".into());
-            }
-            JobRequest::Google {
-                query,
-                limit,
-                image_format,
-                video_format,
-            }
+    if let JobRequest::Google { query, .. } = &mut request {
+        *query = query.trim().to_string();
+        if query.is_empty() {
+            return Err("Mot-clé vide".into());
         }
-        other => other,
-    };
+    }
     let (kind, label, limit) = match &request {
         JobRequest::Google { query, limit, .. } => {
             (JobKind::Google, format!("Google : {query}"), *limit)
@@ -601,7 +626,8 @@ pub async fn recent_media(
 
 /// Annule tous les jobs (en attente et en cours) puis attend, au plus `timeout`, que plus rien ne
 /// tourne : les ffmpeg lancés par les jobs sont tués à l'abandon des futurs (`kill_on_drop`).
-/// Utilisé avant l'installation d'une mise à jour (ffmpeg.exe verrouille le dossier d'installation).
+/// Utilisé à la fermeture et avant l'installation d'une mise à jour (ffmpeg.exe verrouille le dossier
+/// d'installation).
 pub async fn cancel_all(app: &AppHandle, timeout: Duration) {
     let Some(state) = app.try_state::<QueueState>() else {
         return;
@@ -649,7 +675,10 @@ mod request_tests {
             r#"{"kind":"google","query":"chat","limit":50,"imageFormat":"webp","videoFormat":"av1"}"#,
         )
         .unwrap();
-        assert_eq!(r.formats(), (Some(ImageFormat::Webp), Some(VideoFormat::Av1)));
+        assert_eq!(
+            r.formats(),
+            (Some(ImageFormat::Webp), Some(VideoFormat::Av1))
+        );
     }
 
     #[test]
@@ -660,5 +689,21 @@ mod request_tests {
             serde_json::from_str(r#"{"kind":"redditSaved","limit":0,"imageFormat":"jpg"}"#)
                 .unwrap();
         assert_eq!(r.formats(), (Some(ImageFormat::Jpg), None));
+    }
+
+    #[tokio::test]
+    async fn panic_becomes_job_error() {
+        let ok = no_panic(async { Ok(1) }).await;
+        assert_eq!(ok.unwrap(), 1);
+        let n = 3;
+        let err = no_panic(async move {
+            tokio::task::yield_now().await;
+            if n > 0 {
+                panic!("boum {n}");
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(err.unwrap_err().to_string(), "Erreur interne : boum 3");
     }
 }

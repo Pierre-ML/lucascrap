@@ -18,49 +18,38 @@
 //!   elle n'est relâchée qu'en cas d'échec avant le lancement.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-#[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use reqwest::{redirect::Policy, Client, Url};
+use futures::StreamExt;
+use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
+use tauri::Emitter;
 
 const LATEST_API: &str = "https://api.github.com/repos/Pierre-ML/lucascrap/releases/latest";
-#[cfg(windows)]
 const UPDATER_URL: &str =
     "https://github.com/Pierre-ML/lucascrap/releases/latest/download/Lucascrap-Update.exe";
-#[cfg(windows)]
 const UPDATER_FILE: &str = "Lucascrap-Update.exe";
 /// Taille maximale acceptée pour l'exe de mise à jour.
-#[cfg(windows)]
 const MAX_BYTES: u64 = 300 * 1024 * 1024;
-#[cfg(windows)]
 const PROGRESS_EVENT: &str = "app-update-progress";
-#[cfg(windows)]
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// Argument lu par l'updater : PID de l'app à attendre.
 const WAIT_PID_ARG: &str = "/MDL_WAITPID=";
 /// Attente maximale de l'arrêt des jobs (et de leurs ffmpeg) avant de lancer l'updater.
-#[cfg(windows)]
 const QUEUE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Délai avant `app.exit(0)` (réponse à la page), puis délai du filet de terminaison forcée.
-#[cfg(windows)]
 const EXIT_DELAY: Duration = Duration::from_millis(300);
-#[cfg(windows)]
 const EXIT_FALLBACK: Duration = Duration::from_secs(10);
 
 /// Vrai dès qu'une installation de mise à jour est en cours (téléchargement ou lancement).
-#[cfg(windows)]
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// Prend la garde ; `None` si une installation est déjà en cours. Relâchée au `Drop`, sauf après `keep()`.
-#[cfg_attr(not(windows), allow(dead_code))]
 struct InstallGuard<'a> {
     flag: &'a AtomicBool,
     release: bool,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl<'a> InstallGuard<'a> {
     fn acquire(flag: &'a AtomicBool) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -85,7 +74,6 @@ impl Drop for InstallGuard<'_> {
     }
 }
 
-#[cfg(windows)]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Progress {
@@ -204,22 +192,6 @@ pub async fn app_check_update(app: tauri::AppHandle) -> Result<UpdateInfo, Strin
 /// Refusé en dev. Un seul appel à la fois : un second appel pendant l'installation est refusé.
 #[tauri::command]
 pub async fn app_install_update(app: tauri::AppHandle) -> Result<(), String> {
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Err("La mise à jour automatique n'est disponible que sous Windows.".into())
-    }
-    #[cfg(windows)]
-    {
-        install(app).await
-    }
-}
-
-#[cfg(windows)]
-async fn install(app: tauri::AppHandle) -> Result<(), String> {
-    use futures::StreamExt;
-    use tauri::Emitter;
-
     if cfg!(debug_assertions) {
         return Err("Mise à jour indisponible en mode développement.".into());
     }
@@ -293,7 +265,6 @@ async fn install(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 /// Ferme l'app après `EXIT_DELAY` (réponse à la page), avec filet de terminaison forcée.
-#[cfg(windows)]
 fn exit_soon(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(EXIT_DELAY);
@@ -309,19 +280,6 @@ fn exit_soon(app: tauri::AppHandle) {
 /// Refusé en dev ; partage la garde `INSTALLING` avec la mise à jour.
 #[tauri::command]
 pub async fn app_uninstall(app: tauri::AppHandle) -> Result<(), String> {
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        Err("Désinstallation disponible uniquement sous Windows.".into())
-    }
-    #[cfg(windows)]
-    {
-        uninstall(app).await
-    }
-}
-
-#[cfg(windows)]
-async fn uninstall(app: tauri::AppHandle) -> Result<(), String> {
     if cfg!(debug_assertions) {
         return Err("Désinstallation indisponible en mode développement.".into());
     }
@@ -351,7 +309,6 @@ fn wait_pid_arg(pid: u32) -> String {
 }
 
 /// Lance un exe graphique sans lien avec l'app (aucune console, aucun `cmd`).
-#[cfg(windows)]
 fn spawn_detached(path: &std::path::Path, args: &[String]) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(path);
@@ -365,14 +322,12 @@ fn spawn_detached(path: &std::path::Path, args: &[String]) -> std::io::Result<()
 }
 
 /// Lance DIRECTEMENT l'updater avec le PID de l'app à attendre.
-#[cfg(windows)]
 fn launch(path: &std::path::Path) -> Result<(), String> {
     spawn_detached(path, &[wait_pid_arg(std::process::id())])
         .map_err(|e| format!("Lancement de la mise à jour impossible : {e}"))
 }
 
 /// Filet de sécurité : termine immédiatement le processus (sans destructeurs ni `atexit`).
-#[cfg(windows)]
 fn terminate_self() -> ! {
     #[link(name = "kernel32")]
     unsafe extern "system" {

@@ -6,7 +6,10 @@ mod settings;
 mod sources;
 mod updater;
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+use std::time::Duration;
+
+use tauri::{Manager, RunEvent, WindowEvent};
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -33,6 +36,18 @@ pub fn run() {
             updater::app_install_update,
             updater::app_uninstall,
         ])
-        .run(tauri::generate_context!())
-        .expect("erreur au lancement de l'application Tauri");
+        .on_window_event(|window, event| {
+            // La fenêtre Google hors écran ne doit pas garder l'app en vie, invisible
+            if window.label() == "main" && matches!(event, WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("erreur au lancement de l'application Tauri")
+        .run(|app, event| {
+            // Arrête les jobs (ffmpeg tués, temporaires supprimés) et persiste downloaded.json
+            if let RunEvent::Exit = event {
+                tauri::async_runtime::block_on(queue::cancel_all(app, Duration::from_secs(2)));
+            }
+        });
 }

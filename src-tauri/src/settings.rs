@@ -146,9 +146,10 @@ pub async fn save_settings(
     std::fs::create_dir_all(&dest).map_err(|e| format!("Dossier de destination invalide : {e}"))?;
     let path = settings_path(&app).map_err(|e| e.to_string())?;
     let raw = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    // Sous le verrou : deux enregistrements simultanés partagent le même fichier temporaire
+    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
     write_atomic(&path, &raw).map_err(|e| format!("Enregistrement impossible : {e}"))?;
     allow_dest(&app, &dest);
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
     *guard = s.clone();
     Ok(s)
 }
@@ -171,10 +172,9 @@ mod tests {
 
     #[test]
     fn formats_json_and_quality_bounds() {
-        let s: Settings = serde_json::from_str(
-            r#"{"imageFormat":"avif","videoFormat":"vp9","imageQuality":10}"#,
-        )
-        .unwrap();
+        let s: Settings =
+            serde_json::from_str(r#"{"imageFormat":"avif","videoFormat":"vp9","imageQuality":10}"#)
+                .unwrap();
         assert_eq!(s.image_format, ImageFormat::Avif);
         assert_eq!(s.video_format, VideoFormat::Vp9);
         assert_eq!(s.normalized().image_quality, 50);

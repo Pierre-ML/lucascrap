@@ -5,17 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use regex::Regex;
 use serde::Serialize;
 use tokio::process::Command;
 
 use crate::settings::{ImageFormat, VideoFormat};
 
-#[cfg(windows)]
 const EXE_NAME: &str = "ffmpeg.exe";
-#[cfg(not(windows))]
-const EXE_NAME: &str = "ffmpeg";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,9 +45,8 @@ fn command(bin: &Path) -> Command {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        .kill_on_drop(true)
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
 }
 
@@ -347,7 +343,11 @@ async fn video_pass(
         args.extend(["-map", "0:v:0", "-map", "1:a:0", "-shortest", "-dn"].map(OsString::from));
     }
     if reencode {
-        args.extend(encode_args(format, crf, aom).into_iter().map(OsString::from));
+        args.extend(
+            encode_args(format, crf, aom)
+                .into_iter()
+                .map(OsString::from),
+        );
     } else {
         args.extend(["-c", "copy", "-movflags", "+faststart"].map(OsString::from));
     }

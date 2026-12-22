@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{bail, Context};
-use futures::StreamExt;
+use anyhow::{Context, bail};
+use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -39,7 +39,10 @@ struct Shared {
     seen_hashes: HashSet<[u8; 32]>,
     /// Chemins finaux déjà attribués (minuscules, FS insensible à la casse)
     reserved: HashSet<String>,
+    /// Places prises sur la limite (réservées avant l'écriture du fichier final)
     saved: u32,
+    /// Fichiers finaux en cours d'écriture : ne pas abandonner ces futurs
+    moving: u32,
 }
 
 struct Ctx {
@@ -49,6 +52,7 @@ struct Ctx {
     log: JobLogger,
     store: Arc<DownloadedStore>,
     shared: Mutex<Shared>,
+    stop: CancellationToken,
 }
 
 impl Ctx {
@@ -86,6 +90,7 @@ pub async fn run(
         job,
         log,
         shared: Mutex::new(Shared::default()),
+        stop: stop.clone(),
     });
 
     let candidates =
@@ -100,33 +105,61 @@ pub async fn run(
             }
         })
         .buffer_unordered(parallel);
-    let mut results = std::pin::pin!(results);
-
-    let mut limit_reached = false;
-    loop {
-        let item = tokio::select! {
-            _ = stop.cancelled() => break,
-            it = results.next() => it,
-        };
-        let Some((c, res)) = item else { break };
-        match res {
-            Ok(Outcome::Saved) | Ok(Outcome::Discarded) => {}
-            Ok(Outcome::Skipped) => ctx.job.update(|i| i.skipped += 1),
-            Err(e) => {
-                ctx.job.update(|i| i.failed += 1);
-                ctx.log.warn(format!("Échec {} : {e:#}", short(&c.url)));
-            }
+    let report = |c: MediaCandidate, res| match res {
+        Ok(Outcome::Saved) | Ok(Outcome::Discarded) => {}
+        Ok(Outcome::Skipped) => ctx.job.update(|i| i.skipped += 1),
+        Err(e) => {
+            ctx.job.update(|i| i.failed += 1);
+            ctx.log.warn(format!("Échec {} : {e:#}", short(&c.url)));
         }
-        if ctx.limit_reached(&ctx.shared()) {
-            limit_reached = true;
-            ctx.log
-                .info(format!("Limite de {} atteinte", ctx.cfg.limit));
-            stop.cancel();
-            break;
-        }
+    };
+    let moving = || ctx.shared().moving > 0;
+    let limit_reached = drive(results, ctx.cfg.limit, &stop, moving, report).await;
+    if limit_reached {
+        ctx.log
+            .info(format!("Limite de {} atteinte", ctx.cfg.limit));
+        stop.cancel();
     }
     // Au retour, le stream est détruit : drop du receiver + abandon des téléchargements en cours
     limit_reached
+}
+
+/// Consomme les résultats jusqu'à la fin du flux, l'arrêt (`stop`) ou `limit` médias réellement
+/// enregistrés. Après un arrêt, attend encore les fichiers finaux en cours d'écriture (`moving`).
+/// Renvoie true si la limite est atteinte.
+async fn drive<T>(
+    results: impl Stream<Item = (T, anyhow::Result<Outcome>)>,
+    limit: u32,
+    stop: &CancellationToken,
+    moving: impl Fn() -> bool,
+    mut report: impl FnMut(T, anyhow::Result<Outcome>),
+) -> bool {
+    let mut results = std::pin::pin!(results);
+    let mut saved = 0;
+    while !stop.is_cancelled() || moving() {
+        let item = tokio::select! {
+            _ = stop.cancelled(), if !stop.is_cancelled() => continue,
+            it = results.next() => it,
+        };
+        let Some((c, res)) = item else { break };
+        if matches!(res, Ok(Outcome::Saved)) {
+            saved += 1;
+        }
+        report(c, res);
+        if limit > 0 && saved >= limit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compte un fichier final en cours d'écriture, même si le futur panique.
+struct Moving<'a>(&'a Ctx);
+
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        self.0.shared().moving -= 1;
+    }
 }
 
 /// Supprime les fichiers temporaires d'un candidat, même si le futur est abandonné.
@@ -196,7 +229,7 @@ async fn process(ctx: &Ctx, c: &MediaCandidate) -> anyhow::Result<Outcome> {
         Kind::Video { forced } => {
             let audio = match &c.audio_url {
                 Some(a) => match download(&ctx.http, a, c.referer.as_deref(), &audio_path).await {
-                    Ok(_) => Some(audio_path.as_path()),
+                    Ok(()) => Some(audio_path.as_path()),
                     Err(e) => {
                         ctx.log
                             .warn(format!("Audio indisponible pour {} : {e:#}", short(&c.url)));
@@ -250,7 +283,7 @@ async fn process(ctx: &Ctx, c: &MediaCandidate) -> anyhow::Result<Outcome> {
     // Réservation du nom final et du compteur sous verrou
     let reserved = {
         let mut sh = ctx.shared();
-        if ctx.limit_reached(&sh) {
+        if ctx.stop.is_cancelled() || ctx.limit_reached(&sh) {
             return Ok(Outcome::Discarded);
         }
         if sh.seen_hashes.insert(hash) {
@@ -258,6 +291,7 @@ async fn process(ctx: &Ctx, c: &MediaCandidate) -> anyhow::Result<Outcome> {
             let path = unique_path(&ctx.cfg.dest_dir, &stem, ext, &sh.reserved);
             sh.reserved.insert(path.to_string_lossy().to_lowercase());
             sh.saved += 1;
+            sh.moving += 1;
             Some(path)
         } else {
             None
@@ -268,13 +302,16 @@ async fn process(ctx: &Ctx, c: &MediaCandidate) -> anyhow::Result<Outcome> {
         remember(ctx, &c.key).await;
         return Ok(Outcome::Skipped);
     };
-    ctx.job.update(|i| i.saved += 1);
+    let _moving = Moving(ctx);
 
     if let Err(e) = move_file(&out, &final_path).await {
-        ctx.shared().saved -= 1;
-        ctx.job.update(|i| i.saved = i.saved.saturating_sub(1));
+        let mut sh = ctx.shared();
+        sh.saved -= 1;
+        // Rien n'est enregistré : un contenu identique doit pouvoir être retenté
+        sh.seen_hashes.remove(&hash);
         return Err(e).context("écriture du fichier final");
     }
+    ctx.job.update(|i| i.saved += 1);
     remember(ctx, &c.key).await;
 
     ctx.job.media_saved(MediaSaved {
@@ -301,7 +338,7 @@ async fn download(
     url: &str,
     referer: Option<&str>,
     dest: &Path,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<()> {
     let mut req = http.get(url);
     if let Some(r) = referer {
         req = req.header(reqwest::header::REFERER, r);
@@ -316,16 +353,16 @@ async fn download(
         bail!("page HTML reçue au lieu d'un média");
     }
     let mut f = tokio::fs::File::create(dest).await?;
-    let mut n = 0u64;
+    let mut empty = true;
     while let Some(chunk) = resp.chunk().await? {
         f.write_all(&chunk).await?;
-        n += chunk.len() as u64;
+        empty &= chunk.is_empty();
     }
     f.flush().await?;
-    if n == 0 {
+    if empty {
         bail!("fichier vide");
     }
-    Ok(n)
+    Ok(())
 }
 
 /// Type réel d'après les magic bytes.
@@ -438,7 +475,11 @@ async fn move_file(from: &Path, to: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     // Volumes différents : copie puis suppression
-    tokio::fs::copy(from, to).await?;
+    if let Err(e) = tokio::fs::copy(from, to).await {
+        // Disque plein, support retiré… : pas de fichier tronqué
+        let _ = tokio::fs::remove_file(to).await;
+        return Err(e.into());
+    }
     let _ = tokio::fs::remove_file(from).await;
     Ok(())
 }
@@ -533,5 +574,67 @@ mod tests {
             final_stem(n, MediaKind::Video, Some((640, 480))),
             "chat_001"
         );
+    }
+
+    type Item = (u32, anyhow::Result<Outcome>);
+
+    /// Flux de (délai en ms, résultat) exécutés en parallèle, comme dans `run`.
+    fn fake(items: Vec<(u64, anyhow::Result<Outcome>)>) -> impl Stream<Item = Item> {
+        let n = items.len().max(1);
+        futures::stream::iter(items.into_iter().zip(0..))
+            .map(|((ms, r), i)| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                (i, r)
+            })
+            .buffer_unordered(n)
+    }
+
+    /// Un candidat écarté pendant l'écriture du dernier fichier ne doit pas la faire abandonner.
+    #[tokio::test]
+    async fn limit_waits_for_real_saves() {
+        let results = fake(vec![
+            (60, Ok(Outcome::Saved)),
+            (5, Ok(Outcome::Saved)),
+            (20, Ok(Outcome::Discarded)),
+            (5_000, Ok(Outcome::Saved)),
+        ]);
+        let mut seen = Vec::new();
+        let stop = CancellationToken::new();
+        let limit = drive(results, 2, &stop, || false, |i, _| seen.push(i)).await;
+        assert!(limit);
+        assert_eq!(seen, [1, 2, 0]);
+    }
+
+    /// Un échec d'écriture ne compte pas dans la limite.
+    #[tokio::test]
+    async fn failed_save_does_not_count() {
+        let results = fake(vec![
+            (1, Err(anyhow::anyhow!("disque"))),
+            (5, Ok(Outcome::Saved)),
+        ]);
+        let stop = CancellationToken::new();
+        assert!(!drive(results, 2, &stop, || false, |_, _| {}).await);
+    }
+
+    /// L'annulation est immédiate, sauf pour un fichier final en cours d'écriture.
+    #[tokio::test]
+    async fn cancel_waits_only_for_moving_files() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let mut n = 0;
+        drive(
+            fake(vec![(5_000, Ok(Outcome::Saved))]),
+            0,
+            &stop,
+            || false,
+            |_, _| n += 1,
+        )
+        .await;
+        assert_eq!(n, 0);
+
+        let moving = std::cell::Cell::new(true);
+        let results = fake(vec![(20, Ok(Outcome::Saved)), (5_000, Ok(Outcome::Saved))]);
+        drive(results, 0, &stop, || moving.get(), |_, _| moving.set(false)).await;
+        assert!(!moving.get());
     }
 }

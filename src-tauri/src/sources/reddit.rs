@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 
 use super::{MediaCandidate, SourceCtx};
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+pub const ME_URL: &str = "https://www.reddit.com/api/me.json";
 const PAGE_PAUSE: Duration = Duration::from_millis(500);
 const MAX_RETRIES_429: u32 = 3;
 const IMG_EXTS: [&str; 5] = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
@@ -161,8 +161,7 @@ async fn send_retry(ctx: &SourceCtx, build: impl Fn() -> RequestBuilder) -> Resu
 async fn fetch_me(ctx: &SourceCtx, cookie: &str) -> Result<String> {
     let resp = send_retry(ctx, || {
         ctx.http
-            .get("https://www.reddit.com/api/me.json")
-            .header("user-agent", UA)
+            .get(ME_URL)
             .header("cookie", cookie)
             .header("accept", "application/json")
     })
@@ -174,15 +173,17 @@ async fn fetch_me(ctx: &SourceCtx, cookie: &str) -> Result<String> {
         );
     }
     let v: Value = resp.json().await?;
-    match v
-        .pointer("/data/name")
-        .or_else(|| v.get("name"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        Some(n) => Ok(n.to_string()),
+    match me_name(&v) {
+        Some(n) => Ok(n),
         None => bail!("Nom d'utilisateur Reddit introuvable : reconnecte ton compte"),
     }
+}
+
+/// Pseudo dans la réponse de `ME_URL`.
+pub fn me_name(v: &Value) -> Option<String> {
+    s(v, "/data/name")
+        .or_else(|| s(v, "/name"))
+        .map(str::to_string)
 }
 
 async fn fetch_page(
@@ -203,11 +204,7 @@ async fn fetch_page(
         url.push_str(&urlencoding::encode(a));
     }
     let resp = send_retry(ctx, || {
-        let rb = ctx
-            .http
-            .get(&url)
-            .header("user-agent", UA)
-            .header("accept", "application/json");
+        let rb = ctx.http.get(&url).header("accept", "application/json");
         match (oauth, token) {
             (true, Some(t)) => rb.header("authorization", format!("Bearer {t}")),
             _ => rb.header("cookie", cookie),
@@ -305,44 +302,44 @@ async fn extract_media(
     redgifs_token: &mut Option<String>,
 ) -> Vec<Media> {
     // 1. Galerie
-    if post.get("is_gallery").and_then(Value::as_bool) == Some(true) {
-        if let Some(meta) = post.get("media_metadata").and_then(Value::as_object) {
-            let ids: Vec<String> = match post
-                .pointer("/gallery_data/items")
-                .and_then(Value::as_array)
-            {
-                Some(items) => items
-                    .iter()
-                    .filter_map(|it| {
-                        it.get("media_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .collect(),
-                None => meta.keys().cloned().collect(),
-            };
-            let out: Vec<Media> = ids
+    if post.get("is_gallery").and_then(Value::as_bool) == Some(true)
+        && let Some(meta) = post.get("media_metadata").and_then(Value::as_object)
+    {
+        let ids: Vec<String> = match post
+            .pointer("/gallery_data/items")
+            .and_then(Value::as_array)
+        {
+            Some(items) => items
                 .iter()
-                .filter_map(|mid| {
-                    let m = meta.get(mid)?;
-                    if let Some(st) = m.get("status").and_then(Value::as_str) {
-                        if st != "valid" {
-                            return None;
-                        }
-                    }
-                    // Animés : mp4 > gif ; statiques : u
-                    let u = s(m, "/s/mp4")
-                        .or_else(|| s(m, "/s/u"))
-                        .or_else(|| s(m, "/s/gif"))?;
-                    Some(Media {
-                        url: unescape(u),
-                        audio: None,
-                    })
+                .filter_map(|it| {
+                    it.get("media_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
                 })
-                .collect();
-            if !out.is_empty() {
-                return out;
-            }
+                .collect(),
+            None => meta.keys().cloned().collect(),
+        };
+        let out: Vec<Media> = ids
+            .iter()
+            .filter_map(|mid| {
+                let m = meta.get(mid)?;
+                if let Some(st) = m.get("status").and_then(Value::as_str)
+                    && st != "valid"
+                {
+                    return None;
+                }
+                // Animés : mp4 > gif ; statiques : u
+                let u = s(m, "/s/mp4")
+                    .or_else(|| s(m, "/s/u"))
+                    .or_else(|| s(m, "/s/gif"))?;
+                Some(Media {
+                    url: unescape(u),
+                    audio: None,
+                })
+            })
+            .collect();
+        if !out.is_empty() {
+            return out;
         }
     }
 
@@ -354,17 +351,17 @@ async fn extract_media(
         .pointer("/secure_media/reddit_video")
         .or_else(|| post.pointer("/media/reddit_video"))
         .filter(|v| v.is_object());
-    if let Some(rv) = rv {
-        if let Some(fb) = s(rv, "/fallback_url") {
-            let video = strip_query(fb).to_string();
-            let is_gif = rv.get("is_gif").and_then(Value::as_bool) == Some(true);
-            let audio = if is_gif {
-                None
-            } else {
-                find_audio(ctx, &video).await
-            };
-            return vec![Media { url: video, audio }];
-        }
+    if let Some(rv) = rv
+        && let Some(fb) = s(rv, "/fallback_url")
+    {
+        let video = strip_query(fb).to_string();
+        let is_gif = rv.get("is_gif").and_then(Value::as_bool) == Some(true);
+        let audio = if is_gif {
+            None
+        } else {
+            find_audio(ctx, &video).await
+        };
+        return vec![Media { url: video, audio }];
     }
 
     // 3. Imgur .gifv → .mp4
@@ -398,7 +395,7 @@ async fn extract_media(
                     return vec![Media {
                         url: u,
                         audio: None,
-                    }]
+                    }];
                 }
                 Err(e) => ctx.log.warn(format!("Redgifs {id} ignoré : {e}")),
             }
@@ -415,13 +412,13 @@ async fn extract_media(
     }
 
     // 7. Aperçu image
-    if s(post, "/post_hint") == Some("image") {
-        if let Some(u) = s(post, "/preview/images/0/source/url") {
-            return vec![Media {
-                url: unescape(u),
-                audio: None,
-            }];
-        }
+    if s(post, "/post_hint") == Some("image")
+        && let Some(u) = s(post, "/preview/images/0/source/url")
+    {
+        return vec![Media {
+            url: unescape(u),
+            audio: None,
+        }];
     }
     vec![]
 }
@@ -434,7 +431,6 @@ async fn find_audio(ctx: &SourceCtx, video_url: &str) -> Option<String> {
         let ok = ctx
             .http
             .head(&cand)
-            .header("user-agent", UA)
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -453,7 +449,6 @@ async fn redgifs_token_fetch(ctx: &SourceCtx) -> Result<String> {
     let resp = ctx
         .http
         .get("https://api.redgifs.com/v2/auth/temporary")
-        .header("user-agent", UA)
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -475,7 +470,6 @@ async fn redgifs_url(ctx: &SourceCtx, cache: &mut Option<String>, id: &str) -> R
         let resp = ctx
             .http
             .get(format!("https://api.redgifs.com/v2/gifs/{id}"))
-            .header("user-agent", UA)
             .header("authorization", format!("Bearer {tok}"))
             .send()
             .await?;

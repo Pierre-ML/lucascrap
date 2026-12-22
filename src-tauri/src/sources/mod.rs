@@ -7,6 +7,10 @@ pub mod x;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+/// UA Chrome desktop, commun à toutes les requêtes (sauf l'updater).
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+
 #[derive(Debug, Clone)]
 pub struct MediaCandidate {
     /// Clé stable unique : "google:<url>", "x:<tweetId>:<index>", "reddit:<postId>:<index>"

@@ -70,7 +70,7 @@ Vos réglages, vos sessions et vos médias sont conservés.
 
 ## Développement
 
-Prérequis : Windows 10 ou 11, Node 22 ou plus, Rust stable (MSVC, 1.80 minimum) et les Visual Studio Build Tools.
+Prérequis : Windows 10 ou 11, Node 22 ou plus, Rust stable (MSVC, 1.94 minimum) et les Visual Studio Build Tools.
 
 | Commande | Rôle |
 | --- | --- |
@@ -180,7 +180,7 @@ Your settings, sessions and media are kept.
 
 ## Development
 
-Requirements: Windows 10 or 11, Node 22 or newer, stable Rust (MSVC, 1.80 minimum) and Visual Studio Build Tools.
+Requirements: Windows 10 or 11, Node 22 or newer, stable Rust (MSVC, 1.94 minimum) and Visual Studio Build Tools.
 
 | Command | Purpose |
 | --- | --- |

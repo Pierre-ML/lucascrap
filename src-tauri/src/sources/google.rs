@@ -11,13 +11,13 @@
 //! principal : `collect` tourne dans une tâche tokio du runner de file.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde::de::DeserializeOwned;
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -341,7 +341,12 @@ pub async fn collect(ctx: &SourceCtx, query: &str, tx: Sender<MediaCandidate>) -
         failures = 0;
 
         if state.captcha {
-            deadline += solve_captcha(ctx, win, &state_js).await?;
+            let spent = solve_captcha(ctx, win, &state_js).await?;
+            deadline += spent;
+            // Le temps du captcha ne compte pas non plus dans l'attente de la page Images
+            if let TabStep::Clicked(t) | TabStep::Navigated(t) = &mut tab {
+                *t += spent;
+            }
             continue;
         }
         if state.consent {
@@ -457,10 +462,12 @@ async fn solve_captcha(ctx: &SourceCtx, win: &WebviewWindow, state_js: &str) -> 
                 "Vérification Google non résolue en 3 min : réessaie plus tard"
             ));
         }
-        if let Ok(s) = eval_json::<PageState>(win, state_js).await {
-            if s.error.is_none() && s.ready && !s.captcha {
-                break Ok(());
-            }
+        if let Ok(s) = eval_json::<PageState>(win, state_js).await
+            && s.error.is_none()
+            && s.ready
+            && !s.captcha
+        {
+            break Ok(());
         }
     };
 
