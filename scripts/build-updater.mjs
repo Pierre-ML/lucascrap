@@ -9,7 +9,7 @@
 // Variables d'environnement facultatives (le comportement par défaut ne change pas sans elles) :
 //   MDL_NSIS_DIR        dossier contenant le installer.nsi rendu (défaut : target/release/nsis/x64)
 //   MDL_UPDATE_OUT_DIR  dossier de sortie de l'exe (défaut : target/release/bundle/nsis)
-//   MDL_MAKENSIS        chemin de makensis.exe (défaut : celui téléchargé par Tauri)
+//   MDL_MAKENSIS        chemin de makensis.exe (défaut : celui qu'utilise Tauri)
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -57,15 +57,27 @@ if (renderedVersion !== version) {
 }
 log(`  OK : ${script}`);
 
-// 3. makensis.exe (téléchargé par Tauri dans %LOCALAPPDATA%\tauri\NSIS)
+// 3. makensis.exe, dans le même ordre que tauri-bundler : NSIS_PATH, PATH, puis le NSIS téléchargé dans
+//    %LOCALAPPDATA%\tauri. Ce dossier porte la version de NSIS depuis la CLI 2.13 (NSIS-3.13) et
+//    s'appelait NSIS avant : on prend le plus récent plutôt que de figer un numéro.
 log('3/4 Recherche de makensis.exe...');
 const localAppData = process.env.LOCALAPPDATA
   || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Local') : '');
 const candidates = [];
 if (process.env.MDL_MAKENSIS) candidates.push(path.resolve(process.env.MDL_MAKENSIS));
+if (process.env.NSIS_PATH) candidates.push(path.resolve(process.env.NSIS_PATH, 'makensis.exe'));
+for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+  const exe = path.join(dir.replace(/"/g, ''), 'makensis.exe');
+  if (dir && isFile(exe)) candidates.push(exe);
+}
 if (localAppData) {
-  candidates.push(path.join(localAppData, 'tauri', 'NSIS', 'makensis.exe'));
-  candidates.push(path.join(localAppData, 'tauri', 'NSIS', 'Bin', 'makensis.exe'));
+  const toolsDir = path.join(localAppData, 'tauri');
+  let entries = [];
+  try { entries = fs.readdirSync(toolsDir); } catch { /* dossier absent : signalé plus bas */ }
+  const versioned = entries
+    .filter((d) => /^NSIS-\d/i.test(d))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  for (const d of [...versioned, 'NSIS']) candidates.push(path.join(toolsDir, d, 'makensis.exe'));
 }
 const makensis = candidates.find(isFile);
 if (!makensis) {
